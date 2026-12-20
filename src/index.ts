@@ -1,132 +1,40 @@
 import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
-import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
-import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
+import { VERSION as PI_VERSION, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { query, EffortLevel, SDKMessage, SettingSource, ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { createSession, deleteSession, getSessionPath, type AssistantRecord } from "cc-session-io";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
-import { dirname } from "path";
-import { PROVIDER_ID, messageContentToText } from "./convert.js";
+import { appendFileSync, realpathSync, statSync } from "fs";
+import { messageContentToText } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
 import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
-import { debugLogPath, diagLogPath } from "./log-paths.js";
-import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
+import { debugLogPath } from "./log-paths.js";
+import { claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { digestMessage } from "./message-digests.js";
 import { compareHistory, copyRecording, importHistory, LiveRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
-import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
+import { deleteSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { claudeCodeSettings, globalConfigPath, loadConfig, settingSources, type Config } from "./config.js";
+import { claudeCodeSettings, settingSources, type Config } from "./config.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
-import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
+import { sessionCwdFor, summarySessionFor } from "./session-cwd.js";
 import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
 import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
-import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
+import { DEBUG, debug, makeCliDebugOptions } from "./debug.js";
 import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
+import { createExtension, resetAskClaudeWarning } from "./registration.js";
+import { diagDump, knownSessionIds, loadedSessionStates, markRebuildHooks, sessionRegistry, sessionStateFor, sessionTag, setSessionStateFor, sharedSessions } from "./session-registry.js";
+import { abortable, lazy } from "./lazy.js";
 
-/** Unconditional diagnostic dump — for "should never happen" paths. Creates pi's agent
- *  dir itself: callers run inside streamSimple, where a missing dir must not throw. */
-function diagDump(label: string, data: Record<string, unknown>) {
-	const ts = new Date().toISOString();
-	const entry = { ts, moduleInstanceId, label, ...data };
-	const logPath = diagLogPath();
-	mkdirSync(dirname(logPath), { recursive: true });
-	appendFileSync(logPath, JSON.stringify(entry) + "\n");
-	debug(`DIAG: ${label} (see ${logPath})`);
-}
-
-// --- Constants ---
-
-// Marks which bridge module instance owns the registered provider's stream fn.
-// Full registration policy (first vs later instances, shared vs own registry):
-// see the "--- Provider ---" block in activate() below.
-const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
-
-// MODELS is buildModels(getModels("anthropic")) — projection kept in models.js.
-const MODELS = buildModels(getModels("anthropic"));
+debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
 let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
-
-// --- Session persistence ---
-
-/** Mirror of the CC conversation one pi session's turns are running on. One
- *  entry per pi session: a bridge process serves several sessions at once
- *  (pi-subagents children run their own AgentSessions), and a single shared
- *  slot forced them to fight over it — a length-matching foreign sync could
- *  REUSE or rebuild another session's CC file, and the completion capture was
- *  last-writer-wins (a foreground child in the parent's first turn permanently
- *  reassigned the parent's conversation). Keyed lookup removes the fight: each
- *  session's reads, writes and teardown marks touch only its own mirror.
- *
- *  One registry per process, shared by every module instance (Symbol.for, like
- *  MARK_REBUILD_HOOKS_KEY): a /reload or worktree instance must see the newest
- *  in-memory state, compare-and-set against the same objects, and wait on the
- *  same stopping children, or an old instance's post-exit save could overwrite
- *  a newer pointer. */
-const SESSION_REGISTRY_KEY = Symbol.for("claude-bridge:sessionRegistry");
-interface SessionRegistry {
-	states: Map<string, SessionState>;
-	/** Keys whose persisted state has been read once; memory is authoritative after. */
-	loaded: Set<string>;
-	/** Real pi session ids this process has read or written state for. */
-	known: Set<string>;
-	writers: Map<string, Promise<void>>;
-}
-const sessionRegistry: SessionRegistry = ((globalThis as Record<symbol, unknown>)[SESSION_REGISTRY_KEY] as SessionRegistry | undefined)
-	?? { states: new Map(), loaded: new Set(), known: new Set(), writers: new Map() };
-(globalThis as Record<symbol, unknown>)[SESSION_REGISTRY_KEY] = sessionRegistry;
-const sharedSessions = sessionRegistry.states;
-const loadedSessionStates = sessionRegistry.loaded;
-const knownSessionIds = sessionRegistry.known;
-
-/** The mirror for `piSessionId`, or null when this session has none yet. A pi
- *  session reads its persisted pointer on first use (restart, /reload).
- *  Unattributed calls (a host that omits options.sessionId) cannot safely share a
- *  mirror, so they have none and always import independently. */
-function sessionStateFor(piSessionId: string | null | undefined): SessionState | null {
-	if (piSessionId == null) return null;
-	if (!loadedSessionStates.has(piSessionId)) {
-		knownSessionIds.add(piSessionId);
-		const stored = loadSessionState(piSessionId, (message) => diagDump("session_state_rejected", { piSessionId, message }));
-		loadedSessionStates.add(piSessionId);
-		if (stored) sharedSessions.set(piSessionId, stored);
-	}
-	return sharedSessions.get(piSessionId) ?? null;
-}
-
-/** A pi fork or clone starts from its parent's state, dirty, so its first turn
- *  forks the parent's CC session instead of importing pi's history. Memory only:
- *  the parent's own pointer is saved only once its child exits. */
-function inheritSessionState(parentFile: string, piSessionId: string): void {
-	let text: string;
-	try { text = readFileSync(parentFile, "utf8"); }
-	catch (error) {
-		// pi writes a session file at its first message, so a parent without one has no state.
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-		throw error;
-	}
-	const header = JSON.parse(text.split("\n", 1)[0]);
-	if (header?.type !== "session" || typeof header.id !== "string") throw new Error(`no session header in ${parentFile}`);
-	const parent = sessionStateFor(header.id);
-	if (!parent) return;
-	setSessionStateFor(piSessionId, { ...parent, ...copyRecording(parent), dirtyTail: true });
-	debug(`session_start:fork: inherited ${parent.ccSessionId} from piSession=${header.id} ${sessionTag(piSessionId)}`);
-}
-
-/** Replace (or plant) the mirror for `piSessionId`. */
-function setSessionStateFor(piSessionId: string, state: SessionState | null): void {
-	knownSessionIds.add(piSessionId);
-	loadedSessionStates.add(piSessionId);
-	if (state === null) sharedSessions.delete(piSessionId);
-	else sharedSessions.set(piSessionId, state);
-}
 
 // pi replaced one of its sessions' history (compact, tree) rather than appending
 // to it. Copied onto that session's parked queries (armStaleContexts), whose
@@ -138,18 +46,6 @@ function setSessionStateFor(piSessionId: string, state: SessionState | null): vo
 // marking across that boundary kills healthy queries (or, worse, rebuilds the
 // parent around a compaction that never touched it).
 const historyRewrittenBySession = new Set<string>();
-
-/** Handlers that arm rewrite staleness, one per module instance. Worktree-
- *  spawned subagents can load this module fresh (pi's loader cache is keyed on
- *  cwd, and a worktree cwd clears it), while the serving instance — whose
- *  streamSimple the pi sessions actually call — is whoever registered first.
- *  A fresh instance must forward its session's rewrites to the serving one.
- *  Symbol.for: one registry per process, like SHARED_CAPTURES_KEY below. */
-const MARK_REBUILD_HOOKS_KEY = Symbol.for("claude-bridge:markRebuildHooks");
-type MarkRebuildHook = (piSession: string | null, event: string) => void;
-const markRebuildHooks: Set<MarkRebuildHook> =
-	((globalThis as Record<symbol, unknown>)[MARK_REBUILD_HOOKS_KEY] as Set<MarkRebuildHook> | undefined) ?? new Set();
-(globalThis as Record<symbol, unknown>)[MARK_REBUILD_HOOKS_KEY] = markRebuildHooks;
 
 /** pi mutated its messages array out from under us: force the next
  *  syncSharedSession down REBUILD, and arm the discard above. `piSession`
@@ -185,12 +81,6 @@ function armStaleContexts(): void {
 // owning instance's contexts and SessionState match the key.
 markRebuildHooks.add(markRebuildForSession);
 
-/** Event handlers call this: it fans the rewrite out to every module instance
- *  in the process, of which exactly one is serving provider traffic for any
- *  given pi session. */
-function sponsorMarkRebuildForSession(piSession: string | null, event: string): void {
-	for (const hook of markRebuildHooks) hook(piSession, event);
-}
 
 // Pi doesn't pass tool results directly — it appends them to the context and calls
 // the provider again. Thin wrapper over extract-tool-results.js that adds per-turn
@@ -370,8 +260,7 @@ async function reportHeldRateLimit(c: QueryContext, model: Model<any>): Promise<
 }
 
 /** `context` must already be in bridge shape (toBridgeContext). */
-function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleStreamOptions, traceCallId?: string): AssistantMessageEventStream {
-	const stream = createAssistantMessageEventStream();
+function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleStreamOptions, traceCallId?: string, stream = createAssistantMessageEventStream()): AssistantMessageEventStream {
 	void runIsolatedSummary(model, context, options, stream, traceCallId);
 	return stream;
 }
@@ -381,13 +270,12 @@ function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleS
  *  conversation even when it carries that conversation's sessionId, so it never touches
  *  the conversation's Claude Code session: a one-shot text prompt runs on the isolated
  *  path, anything else fails on the stream. */
-function streamDirectCall(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+function streamDirectCall(model: Model<any>, context: Context, options?: SimpleStreamOptions, stream = createAssistantMessageEventStream()): AssistantMessageEventStream {
 	const bridgeContext = toBridgeContext(context);
 	const [message, ...rest] = bridgeContext.messages;
 	const oneShot = !bridgeContext.tools?.length && rest.length === 0 && message?.role === "user"
 		&& (typeof message.content === "string" || message.content.every((block) => block.type === "text"));
-	if (oneShot) return isolatedStreamFn(model, bridgeContext, options);
-	const stream = createAssistantMessageEventStream();
+	if (oneShot) return isolatedStreamFn(model, bridgeContext, options, undefined, stream);
 	const error = newAssistantOutput(model, "", "error", "claude-bridge: direct pi-ai calls support only a single text user message with no tools");
 	queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error }));
 	return stream;
@@ -425,6 +313,8 @@ async function runIsolatedSummary(
 		const thinking = thinkingForReasoning(model, options?.reasoning);
 		debug(`compact summary: spawn model=${cliModel} registeredModel=${model.id} effort=${effort ?? "default"}${thinking ? " thinking=disabled" : ""} promptLen=${promptText.length}`);
 
+		const queryImpl = queryOverride ?? await abortable(loadQuery(), options?.signal);
+		if (options?.signal?.aborted) return endAborted();
 		sdkQuery = queryImpl({
 			prompt: promptText,
 			options: {
@@ -498,7 +388,7 @@ async function runIsolatedSummary(
 		endStream(stream, { type: "done", reason: "stop", message: output });
 	} catch (err) {
 		// Closing the query on abort can reject the iteration.
-		if (wasAborted) return endAborted();
+		if (wasAborted || options?.signal?.aborted) return endAborted();
 		const msg = errorMessage(err);
 		debug("runIsolatedSummary threw; pushing terminal error", err);
 		endStream(stream, { type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
@@ -707,12 +597,13 @@ function syncSharedSession(
 }
 
 // The SDK's query(), or a test double (see setQuery).
-let queryImpl: typeof query = query;
+let queryOverride: typeof query | null = null;
+const loadQuery = lazy(async () => (await import("@anthropic-ai/claude-agent-sdk")).query);
 
 // @internal
 export const __test = {
 	setQuery(fn: typeof query | null) {
-		queryImpl = fn ?? query;
+		queryOverride = fn;
 	},
 	resetSharedSession(piSessionId?: string) {
 		// No id: full reset (the pre-map semantics — tests start from a blank slate),
@@ -752,9 +643,7 @@ export const __test = {
 	setPiUI(ui: ExtensionUIContext | null) {
 		piUI = ui;
 	},
-	resetAskClaudeWarning() {
-		askClaudeWarningShown = false;
-	},
+	resetAskClaudeWarning,
 	resetRateLimitWarn() {
 		rateLimitWarnings.clear();
 		warnedUnplannedOverage = false;
@@ -838,9 +727,6 @@ setTraceNotifier((message) => {
 });
 const activeQueryContexts = new Set<QueryContext>();
 
-// Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
-// per module instance, which pi's per-session reruns of the factory below share.
-let askClaudeWarningShown = false;
 
 // Share notice dedupe across queries and sessions, but track each plan window separately.
 const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
@@ -940,11 +826,6 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 
 // --- Usage helpers ---
 
-// One process serves several pi sessions at once (in-process subagents), so log
-// lines diag/audit-cache.mjs pairs on carry the pi session they belong to.
-function sessionTag(piSessionId: string | null | undefined): string {
-	return `piSession=${piSessionId ?? "none"}`;
-}
 
 // The counter mapping lives in usage.ts; the debug line is this side's job, so every
 // call site logs the same way rather than three times over.
@@ -1795,7 +1676,7 @@ function dropParkedQuery(c: QueryContext): void {
 
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
  *  Two cases: tool result delivery (active query) or fresh query. */
-function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions, stream = createAssistantMessageEventStream()): AssistantMessageEventStream {
 	// pi hands providers a transcript (prompt/tools folded into system messages) — fold it
 	// back out to the prompt/tools fields every syncSharedSession call below assumes (issue #106).
 	const traceCallId = traceId("call");
@@ -1809,12 +1690,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	if (options?.cacheRetention === "none") {
 		debug(`provider: one-off summarizer call (cacheRetention none) routed to isolated summary, msgs=${context.messages.length}`);
 		traceEvent("route", { callId: traceCallId, route: "isolated-summary" });
-		return isolatedStreamFn(model, context, options, traceCallId);
+		return isolatedStreamFn(model, context, options, traceCallId, stream);
 	}
 
 	if (options?.sessionId) noticeDroppedTurn(options.sessionId, context.messages);
 
-	const stream = createAssistantMessageEventStream();
 	// Report a failure before any query exists on the stream, as pi-ai's provider
 	// contract expects, rather than as a synchronous exception.
 	const failBeforeQuery = (err: unknown) => {
@@ -1960,8 +1840,12 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	activeQueryContexts.add(queryCtx);
 	let createdBeforeLaunch: { id: string; cwd: string } | undefined;
 	void (async () => {
+		options?.signal?.throwIfAborted();
+		const queryImpl = queryOverride ?? await abortable(loadQuery(), options?.signal);
+		if (queryCtx.discarded) return;
 		await waitForSessionWriter(sessionStateFor(queryCtx.piSessionId)?.ccSessionId, options?.signal);
 		if (queryCtx.discarded) return;
+		options?.signal?.throwIfAborted();
 
 		const traceQueryId = queryCtx.traceQueryId = traceId("query");
 
@@ -2316,166 +2200,21 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	return stream;
 }
 
-// --- Extension registration ---
+export const runtime = {
+	markRebuildForSession,
+	streamClaudeAgentSdk,
+	streamDirectCall,
+	closeSessionQueries,
+	configure(provider: Config["provider"], longContext: LongContextSettings) {
+		providerSettings = provider;
+		longContextSettings = longContext;
+	},
+	setUI(ui: ExtensionUIContext) {
+		piUI = ui;
+	},
+	clearRejection(sessionId: string) {
+		rejectedToolCalls.delete(sessionId);
+	},
+};
 
-export default function (pi: ExtensionAPI) {
-	const config = loadConfig();
-	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
-	debug("loadConfig:", JSON.stringify(config));
-	providerSettings = config.provider ?? {};
-	// Opus 4.6 and Sonnet 4.6 need these settings to know if they're eligible for 1M context
-	// Validate at the boundary: a non-array here would throw inside every
-	// claudeCodeModelId call and brick the extension at activation.
-	const forceTwoHundredK = Array.isArray(providerSettings.forceTwoHundredK)
-		? providerSettings.forceTwoHundredK.filter((id): id is string => typeof id === "string")
-		: undefined;
-	longContextSettings = {
-		plan: providerSettings.plan ?? "pro",
-		longContextExtraUsage: providerSettings.longContextExtraUsage ?? false,
-		forceTwoHundredK,
-	};
-	const registeredModels = applyLongContext(MODELS, longContextSettings);
-	if (registeredModels.length === 0) {
-		console.error("claude-bridge: no models available from pi-ai's anthropic catalog — update @earendil-works/pi-ai (requires >=1.5.1)");
-	}
-
-	// Pi session lifecycle events: drop the stream registration
-	const clearSession = (event: string) => {
-		// Mirrors and rewrite marks stay: each is keyed by its own pi session id,
-		// so switching sessions or another session's shutdown erases none of them.
-		debug(`${event}: retaining ${sharedSessions.size} shared session${sharedSessions.size === 1 ? "" : "s"}`);
-
-		// Clear the global streamSimple if this instance registered it.
-		// This allows /reload to work — the old instance clears the flag so
-		// the new instance can register fresh without wrapping stale state.
-		const g = globalThis as Record<symbol, any>;
-		if (g[ACTIVE_STREAM_SIMPLE_KEY] === streamClaudeAgentSdk) {
-			debug(`${event}: clearing ACTIVE_STREAM_SIMPLE_KEY`);
-			g[ACTIVE_STREAM_SIMPLE_KEY] = undefined;
-		}
-	};
-	pi.on("session_start", (event, ctx) => {
-		if (ctx.ui && ctx.hasUI !== false) piUI = ctx.ui;
-		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
-		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
-			clearSession(`session_start:${event.reason}`);
-		}
-		if (event.reason === "fork" && event.previousSessionFile) inheritSessionState(event.previousSessionFile, ctx.sessionManager.getSessionId());
-		// At session start, not the first bridge query: AskClaude users run other providers.
-		// Last, so a host API that throws here can't skip the session bookkeeping above.
-		if (config.askClaude?.enabled === true && !askClaudeWarningShown) {
-			askClaudeWarningShown = true;
-			// Optional calls: hosts that load pi extensions (oh-my-pi) may not implement every API.
-			if (!pi.getAllTools?.().some((tool) => tool.name === "AskClaude")) {
-				ctx.ui?.notify?.(`claude-bridge: AskClaude is now a separate package. Install it with \`pi install npm:pi-claude-bridge-askclaude\`, or remove "askClaude" from ${globalConfigPath()}.`, "warning");
-			}
-		}
-	});
-	pi.on("session_before_compact", (event, ctx) => {
-		rememberSummarySession(event.signal, ctx.sessionManager.getSessionId());
-	});
-	pi.on("session_before_tree", (event, ctx) => {
-		rememberSummarySession(event.signal, ctx.sessionManager.getSessionId());
-	});
-	// The provider forwards pi's system message whole (toBridgeContext), so there is
-	// nothing to record here. agent_start still clears a stale tool rejection: a
-	// terminating tool can end the previous run without consuming its rejection (#218).
-	pi.on("agent_start", (_event, ctx) => {
-		rejectedToolCalls.delete(ctx.sessionManager.getSessionId());
-	});
-	pi.on("session_shutdown", (_event, ctx) => {
-		forgetSessionCwd(ctx.sessionManager.getSessionId());
-		closeSessionQueries(ctx.sessionManager.getSessionId());
-		clearSession("session_shutdown");
-	});
-
-	// Pi and summary extensions own compaction and branch summaries; native calls use the
-	// isolated provider path. Observe the completed rewrite below, not its owner.
-
-	// pi /compact and session-tree navigation (rewind / fork-at-point /
-	// branch switch) mutate pi's messages array. Digest sync sees the new
-	// content at the next fresh query; parked queries must be discarded now.
-	// /compact in particular triggers CC's autocompact-thrashing guard (issue #8). Force the next
-	// call down the REBUILD path so CC sees the current history — and, when a
-	// query is parked at a tool boundary while this fires, discard that query
-	// instead of resuming it (markRebuild, discardRewrittenQuery).
-	//
-	// Attributed to the compacting session (ctx.sessionManager belongs to the
-	// session whose runner fired this), so a subagent compacting while its
-	// parent sits parked on the Agent tool result discards nothing — the parent's
-	// query is live and its conversation untouched. Registered by every instance
-	// of this module; instances sponsoring stale marks forward them to the
-	// serving instance via sponsorMarkRebuildForSession.
-	pi.on("session_compact", (event, ctx) =>
-		sponsorMarkRebuildForSession(ctx.sessionManager.getSessionId(), `session_compact:${event.reason}:willRetry=${event.willRetry}`));
-	pi.on("session_tree", (_event, ctx) => sponsorMarkRebuildForSession(ctx.sessionManager.getSessionId(), "session_tree"));
-
-	// Claude Code models expect bash to time out (CC's default is 120s); pi's bash has none.
-	// Set it on the execution copy pi hands tool_call handlers, not in the stored call, so
-	// pi's history keeps the arguments CC sent and a rebuild matches CC's records (#203).
-	// A `background: true` call (added by an extension) doesn't block the turn, so it gets no default.
-	pi.on("tool_call", (event, ctx) => {
-		if (isToolCallEventType("bash", event) && event.input.timeout == null && ctx.model?.provider === PROVIDER_ID
-			&& (event.input as { background?: unknown }).background !== true) {
-			event.input.timeout = 120;
-		}
-	});
-
-	// --- Provider ---
-	//
-	// Registration policy across module instances (a subagent session can load
-	// this module fresh): the FIRST instance registers unconditionally at load,
-	// which is what puts claude-bridge models in the picker before any session
-	// starts. Later instances decide at session_start, when ctx.modelRegistry
-	// reveals who owns this session's registry:
-	//
-	// - Registry already has the provider (host passes the parent's registry down,
-	//   e.g. pi-subagents >=0.14.3): skip. Re-registering would overwrite the
-	//   parent's pinned streamSimple with this instance's fresh — empty-state —
-	//   stream fn, and the parent's next tool-result delivery would route into it.
-	// - Registry lacks the provider (host gives the child its own, e.g. older
-	//   pi-subagents forks): register, or every claude-bridge/* dispatch in the
-	//   child fails with "Model not found" (#91). Even loading the bridge via the
-	//   agent's `extensions:` frontmatter didn't help there — the module loaded,
-	//   hit the old skip-guard, and the child's registry stayed empty.
-	//
-	// A per-instance stream fn registered into a per-instance registry is
-	// self-consistent: that session's traffic flows through this module state,
-	// which starts clean and serves only that session.
-	//
-	// On session_shutdown (including /reload), clearSession() resets
-	// ACTIVE_STREAM_SIMPLE_KEY so a freshly loaded module can register as first
-	// again.
-
-	const g = globalThis as Record<symbol, any>;
-	const providerConfig = {
-		baseUrl: "claude-bridge",
-		apiKey: "not-used",
-		api: "claude-bridge",
-		models: registeredModels,
-		streamSimple: streamClaudeAgentSdk,
-	};
-	if (!g[ACTIVE_STREAM_SIMPLE_KEY]) {
-		// First instance: store our streamSimple and register.
-		g[ACTIVE_STREAM_SIMPLE_KEY] = streamClaudeAgentSdk;
-		pi.registerProvider(PROVIDER_ID, providerConfig);
-	} else {
-		// Later instance: register only if this session's registry lacks the provider.
-		debug(`provider: deferring registration decision to session_start (module=${moduleInstanceId})`);
-		pi.on("session_start", (_event, ctx) => {
-			if (ctx.modelRegistry.getProvider(PROVIDER_ID)) {
-				debug(`provider: registry already has ${PROVIDER_ID}, skipping registration (module=${moduleInstanceId})`);
-				return;
-			}
-			debug(`provider: registry lacks ${PROVIDER_ID}, registering (module=${moduleInstanceId})`);
-			pi.registerProvider(PROVIDER_ID, providerConfig);
-		});
-	}
-
-	// Extensions that call pi-ai's complete()/stream() directly resolve the api id in
-	// pi-ai's own registry, which pi.registerProvider doesn't fill. One process-wide
-	// entry, never removed (/reload clears the registry itself): streamDirectCall
-	// holds no session state, so the latest activation's copy serves every session,
-	// including ones that outlive it. Its config (executable, long context) wins too.
-	registerApiProvider({ api: "claude-bridge", stream: streamDirectCall, streamSimple: streamDirectCall });
-}
+export default createExtension(runtime);
