@@ -1,3 +1,5 @@
+import { contextWindow as windowFor } from "./catalog.js";
+
 const TWO_HUNDRED_K_CONTEXT = 200_000;
 const ONE_M_CONTEXT = 1_000_000;
 
@@ -91,56 +93,12 @@ type ClaudeCodeRuntimeModel = {
 //   measured-good ids get `[1m]`.
 // - The registered contextWindow must match the window the bridge actually
 //   requests, or pi's status bar and compaction threshold misreport.
-// [1m] ids that serve 1M on every plan (sonnet-5-5 measured on Pro with and
-// without Extra Usage; opus-5-5, fable-5-2, mythos-5-1 and mythos-5-2 on Max).
-// A new model serves 200K until someone measures it (diag/context-size.mjs) and
-// adds it here. Known exception unrelated to long context: fable-5 is not included
-// with Pro account without Extra Usage.
-const MEASURED_ONE_M = new Set([
-	"claude-mythos-5-2",
-	"claude-mythos-5-1",
-	"claude-fable-5",
-	"claude-fable-5-1",
-	"claude-fable-5-2",
-	"claude-opus-5-5",
-	"claude-opus-5",
-	"claude-opus-4-8",
-	"claude-opus-4-7",
-  "claude-sonnet-5",
-	"claude-sonnet-5-5",
-	"claude-haiku-5-5",
-]);
-
-// Measured exceptions: pi-ai declares 1M and the [1m] id works, but only when
-// the plan allows it.
-const PLAN_GATED_ONE_M: Record<string, (settings: LongContextSettings) => boolean> = {
-	// [1m] measured 1M on Max plan / extra usage; 429 on Pro without it.
-	"claude-opus-4-6": (settings) => settings.plan === "max" || settings.longContextExtraUsage,
-	// [1m] measured 1M with extra usage only.
-	"claude-sonnet-4-6": (settings) => settings.longContextExtraUsage,
-};
-
 export function resolveClaudeCodeRuntimeModel(
 	model: { id: string },
 	settings: LongContextSettings,
 ): ClaudeCodeRuntimeModel {
-	const modelId = model.id;
-	if (settings.forceTwoHundredK?.includes(modelId)) {
-		return { cliModelId: modelId, contextWindow: TWO_HUNDRED_K_CONTEXT };
-	}
-	if (MEASURED_ONE_M.has(modelId)) {
-		return { cliModelId: `${modelId}[1m]`, contextWindow: ONE_M_CONTEXT };
-	}
-	const planGate = PLAN_GATED_ONE_M[modelId];
-	if (planGate) {
-		const useOneM = planGate(settings);
-		return {
-			cliModelId: useOneM ? `${modelId}[1m]` : modelId,
-			contextWindow: useOneM ? ONE_M_CONTEXT : TWO_HUNDRED_K_CONTEXT,
-		};
-	}
-	// No measured row: bare id at 200K, the safe default (see diag/CONTEXT-SIZE.md).
-	return { cliModelId: modelId, contextWindow: TWO_HUNDRED_K_CONTEXT };
+	const contextWindow = windowFor(model.id, settings);
+	return { cliModelId: contextWindow === ONE_M_CONTEXT ? model.id + "[1m]" : model.id, contextWindow };
 }
 
 export function claudeCodeModelId(model: { id: string }, settings: LongContextSettings): string {
@@ -150,9 +108,8 @@ export function claudeCodeModelId(model: { id: string }, settings: LongContextSe
 /** The model runs at 1M only because the user chose to pay for it through Extra
  *  Usage, so its requests bill there with the plan limit not reached. */
 export function extraUsageByChoice(model: { id: string }, settings: LongContextSettings): boolean {
-	const planGate = PLAN_GATED_ONE_M[model.id];
-	return !!planGate && settings.longContextExtraUsage && !settings.forceTwoHundredK?.includes(model.id)
-		&& !planGate({ ...settings, longContextExtraUsage: false });
+	return settings.longContextExtraUsage && windowFor(model.id, settings) === ONE_M_CONTEXT
+		&& windowFor(model.id, { ...settings, longContextExtraUsage: false }) === TWO_HUNDRED_K_CONTEXT;
 }
 
 // Produce the model metadata registered with pi. The registered contextWindow must

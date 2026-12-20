@@ -4,6 +4,7 @@ import { debug, moduleInstanceId } from "./debug.js";
 import { diagLogPath } from "./log-paths.js";
 import { copyRecording, type SessionState } from "./recording.js";
 import { loadSessionState } from "./session-store.js";
+import { sessions } from "./extension.js";
 
 /** Unconditional diagnostic dump — for "should never happen" paths. Creates pi's agent
  *  dir itself: callers run inside streamSimple, where a missing dir must not throw. */
@@ -60,6 +61,11 @@ export const knownSessionIds = sessionRegistry.known;
  *  mirror, so they have none and always import independently. */
 export function sessionStateFor(piSessionId: string | null | undefined): SessionState | null {
 	if (piSessionId == null) return null;
+	const parent = sessions.forks.get(piSessionId);
+	if (parent) {
+		sessions.forks.delete(piSessionId);
+		inheritSessionState(parent, piSessionId);
+	}
 	if (!loadedSessionStates.has(piSessionId)) {
 		knownSessionIds.add(piSessionId);
 		const stored = loadSessionState(piSessionId, (message) => diagDump("session_state_rejected", { piSessionId, message }));
@@ -116,3 +122,6 @@ export function sponsorMarkRebuildForSession(piSession: string | null, event: st
 	if (state) state.dirtyTail = true;
 	for (const hook of markRebuildHooks) hook(piSession, event);
 }
+
+sessions.inherit = inheritSessionState;
+sessions.rewrite = sponsorMarkRebuildForSession;

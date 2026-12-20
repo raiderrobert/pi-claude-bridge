@@ -39,8 +39,17 @@ it("registers without the query runtime and loads both SDKs on first use", async
 	};
 	cold();
 	for (const handler of handlers) await handler({ reason: "new" }, { cwd: dir, sessionManager: { getSessionId: () => "cold" } });
+	const parentFile = join(dir, "parent.jsonl");
+	writeFileSync(parentFile, JSON.stringify({ type: "session", id: "parent" }));
+	for (const handler of handlers) {
+		await handler({ reason: "fork", previousSessionFile: parentFile }, { cwd: dir, sessionManager: { getSessionId: () => "child" } });
+	}
 	cold();
-	assert.ok(config.models.length);
+	const sources = [...scripts].filter((url) => url.startsWith(new URL("src/", root).href));
+	assert.ok(sources.length > 0 && sources.length <= 2, sources.join("\n"));
+	const bytes = sources.reduce((total, url) => total + readFileSync(new URL(url)).length, 0);
+	assert.ok(bytes <= 12_000, `cold source: ${bytes} bytes`);
+	assert.equal(config.models.length, 17);
 	const model = { ...config.models[0], api: config.api, provider: "claude-bridge" };
 	const context = { messages: [{ role: "user", content: "hi", timestamp: 1 }], tools: [] };
 	const call = (signal) => config.streamSimple(model, context, { sessionId: "cold", signal }).result();
@@ -57,6 +66,12 @@ it("registers without the query runtime and loads both SDKs on first use", async
 	assert.match(output.errorMessage, /offline-missing-claude|ENOENT/);
 	assert.ok(loaded(sdk));
 	assert.ok(loaded(mcp));
+	const { __test } = await import("../src/index.js");
+	const { emptyState } = await import("./lib/session-state.mjs");
+	const parent = emptyState("cc-parent", dir);
+	__test.setSharedSession("parent", parent);
+	assert.deepEqual(__test.getSharedSession("child"), { ...parent, dirtyTail: true });
+	assert.equal(parent.dirtyTail, false);
 	const { getApiProvider, getModels, resetApiProviders } = await import("@earendil-works/pi-ai/compat");
 	const { buildModels, applyLongContext } = await import("../src/models.js");
 	assert.deepEqual(config.models, applyLongContext(buildModels(getModels("anthropic")), { plan: "pro", longContextExtraUsage: false }));

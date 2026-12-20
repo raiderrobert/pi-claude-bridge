@@ -2,7 +2,7 @@
 
 ## UNRELEASED
 
-- **Refactor: load Claude Code on first use** — The picker uses a bundled model list so the bridge can defer Pi imports, the Claude Agent SDK, MCP server, and query runtime. Direct `pi-ai/compat` calls require selecting or using a bridge model first.
+- **Refactor: load Claude Code on first use** — Only the entry point and model catalog load at startup. The bridge defers Pi imports, session storage, the Claude Agent SDK, and the MCP server. Direct `pi-ai/compat` calls require selecting or using a bridge model first.
 
 - **Fix: cut resolution keeps a sibling attachment sharing a parent** — Raised in #327; not seen in real transcripts. Thanks @Oskii.
 - **Fix: no 400 loop when the last turn converts to nothing (#248)** — A rebuilt session whose tail was thinking from another provider, or a reply cut off mid-thought, ended on a placeholder the API rejects, and every retry failed the same way. That turn is now dropped, in the provider and in AskClaude. Thanks @vnetmx.
