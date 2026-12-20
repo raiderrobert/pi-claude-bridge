@@ -5,9 +5,9 @@
 // unparseable file is ignored (error to console.error, empty object returned)
 // so the extension always starts.
 
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { getAgentDir } from "./agent-dir.js";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 export interface Config {
 	/** Removed: AskClaude is its own package. Read only to warn whoever still has it enabled. */

@@ -1,8 +1,3 @@
-// Model selection + display-order policy for the model picker. The picker is
-// driven by pi-ai's anthropic catalog: models appear (and disappear) with it.
-// The one exception is GATED_MODELS, for access-gated ids pi-ai leaves out.
-// Extracted from index.ts so tests can import without activating the extension.
-
 const TWO_HUNDRED_K_CONTEXT = 200_000;
 const ONE_M_CONTEXT = 1_000_000;
 

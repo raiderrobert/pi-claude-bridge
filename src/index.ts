@@ -1,4 +1,5 @@
 import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
+import { registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { VERSION as PI_VERSION, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { query, EffortLevel, SDKMessage, SettingSource, ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
@@ -260,7 +261,8 @@ async function reportHeldRateLimit(c: QueryContext, model: Model<any>): Promise<
 }
 
 /** `context` must already be in bridge shape (toBridgeContext). */
-function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleStreamOptions, traceCallId?: string, stream = createAssistantMessageEventStream()): AssistantMessageEventStream {
+function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleStreamOptions, traceCallId?: string): AssistantMessageEventStream {
+	const stream = createAssistantMessageEventStream();
 	void runIsolatedSummary(model, context, options, stream, traceCallId);
 	return stream;
 }
@@ -270,12 +272,13 @@ function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleS
  *  conversation even when it carries that conversation's sessionId, so it never touches
  *  the conversation's Claude Code session: a one-shot text prompt runs on the isolated
  *  path, anything else fails on the stream. */
-function streamDirectCall(model: Model<any>, context: Context, options?: SimpleStreamOptions, stream = createAssistantMessageEventStream()): AssistantMessageEventStream {
+function streamDirectCall(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const bridgeContext = toBridgeContext(context);
 	const [message, ...rest] = bridgeContext.messages;
 	const oneShot = !bridgeContext.tools?.length && rest.length === 0 && message?.role === "user"
 		&& (typeof message.content === "string" || message.content.every((block) => block.type === "text"));
-	if (oneShot) return isolatedStreamFn(model, bridgeContext, options, undefined, stream);
+	if (oneShot) return isolatedStreamFn(model, bridgeContext, options);
+	const stream = createAssistantMessageEventStream();
 	const error = newAssistantOutput(model, "", "error", "claude-bridge: direct pi-ai calls support only a single text user message with no tools");
 	queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error }));
 	return stream;
@@ -1676,7 +1679,7 @@ function dropParkedQuery(c: QueryContext): void {
 
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
  *  Two cases: tool result delivery (active query) or fresh query. */
-function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions, stream = createAssistantMessageEventStream()): AssistantMessageEventStream {
+function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	// pi hands providers a transcript (prompt/tools folded into system messages) — fold it
 	// back out to the prompt/tools fields every syncSharedSession call below assumes (issue #106).
 	const traceCallId = traceId("call");
@@ -1690,11 +1693,12 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	if (options?.cacheRetention === "none") {
 		debug(`provider: one-off summarizer call (cacheRetention none) routed to isolated summary, msgs=${context.messages.length}`);
 		traceEvent("route", { callId: traceCallId, route: "isolated-summary" });
-		return isolatedStreamFn(model, context, options, traceCallId, stream);
+		return isolatedStreamFn(model, context, options, traceCallId);
 	}
 
 	if (options?.sessionId) noticeDroppedTurn(options.sessionId, context.messages);
 
+	const stream = createAssistantMessageEventStream();
 	// Report a failure before any query exists on the stream, as pi-ai's provider
 	// contract expects, rather than as a synchronous exception.
 	const failBeforeQuery = (err: unknown) => {
@@ -2201,6 +2205,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 }
 
 export const runtime = {
+	registerApiProvider,
 	markRebuildForSession,
 	streamClaudeAgentSdk,
 	streamDirectCall,

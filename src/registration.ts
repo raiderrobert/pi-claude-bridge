@@ -1,6 +1,6 @@
-import { createAssistantMessageEventStream, type Model, type Context, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
-import { isToolCallEventType, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessageEventStream, Model, Context, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { anthropicModels } from "./catalog.js";
 import { applyLongContext, buildModels, type LongContextSettings } from "./models.js";
 import { globalConfigPath, loadConfig, type Config } from "./config.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession } from "./session-cwd.js";
@@ -15,8 +15,7 @@ const PROVIDER_ID = "claude-bridge";
 // see the "--- Provider ---" block in activate() below.
 const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 
-// MODELS is buildModels(getModels("anthropic")) — projection kept in models.js.
-const MODELS = buildModels(getModels("anthropic"));
+const MODELS = buildModels(anthropicModels);
 
 // Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
 // per module instance, which pi's per-session reruns of the factory below share.
@@ -43,6 +42,7 @@ export function createExtension(source: Runtime | (() => Promise<Runtime>)) {
 		if (typeof source !== "function") return source;
 		const loaded = await source();
 		loaded.configure(providerSettings, longContextSettings);
+		registerDirect(loaded.registerApiProvider);
 		if (ui) loaded.setUI(ui);
 		for (const [sessionId, event] of rewrites) loaded.markRebuildForSession(sessionId, event);
 		rewrites.clear();
@@ -52,30 +52,45 @@ export function createExtension(source: Runtime | (() => Promise<Runtime>)) {
 	function route(name: "streamClaudeAgentSdk" | "streamDirectCall") {
 		return (model: Model<any>, context: Context, options?: SimpleStreamOptions) => {
 			if (runtime) return runtime[name](model, context, options);
-			const stream = createAssistantMessageEventStream();
-			pending.set(stream, options?.sessionId);
-			void (async () => {
+			const token = {};
+			pending.set(token, options?.sessionId);
+			const ready = (async () => {
 				try {
 					options?.signal?.throwIfAborted();
 					const loaded = await abortable(load(), options?.signal);
 					options?.signal?.throwIfAborted();
-					if (!pending.has(stream)) throw new Error("Session closed");
-					loaded[name](model, context, options, stream);
+					if (!pending.has(token)) throw new Error("Session closed");
+					return loaded[name](model, context, options);
 				} catch (error) {
-					const reason = options?.signal?.aborted || !pending.has(stream) ? "aborted" : "error";
+					const reason: "aborted" | "error" = options?.signal?.aborted || !pending.has(token) ? "aborted" : "error";
 					const message = error instanceof Error ? error.message : String(error);
-					stream.push({ type: "error", reason, error: newAssistantOutput(model, "", reason, message) });
-					stream.end();
+					const output = newAssistantOutput(model, "", reason, message);
+					return {
+						async result() { return output; },
+						async *[Symbol.asyncIterator]() { yield { type: "error" as const, reason, error: output }; },
+					};
 				} finally {
-					pending.delete(stream);
+					pending.delete(token);
 				}
 			})();
-			return stream;
+			const stream: Pick<AssistantMessageEventStream, "result" | typeof Symbol.asyncIterator> = {
+				async result() { return (await ready).result(); },
+				async *[Symbol.asyncIterator]() { yield* await ready; },
+			};
+			return stream as AssistantMessageEventStream;
 		};
 	}
 
 	const streamClaudeAgentSdk = route("streamClaudeAgentSdk");
 	const streamDirectCall = route("streamDirectCall");
+
+	function registerDirect(register: Runtime["registerApiProvider"]) {
+		register({ api: PROVIDER_ID, stream: streamDirectCall, streamSimple: streamDirectCall });
+	}
+
+	async function selectBridge() {
+		registerDirect(runtime?.registerApiProvider ?? (await import("@earendil-works/pi-ai/compat")).registerApiProvider);
+	}
 
 	return function activate(pi: ExtensionAPI) {
 		const config = loadConfig();
@@ -94,9 +109,6 @@ export function createExtension(source: Runtime | (() => Promise<Runtime>)) {
 		};
 		runtime?.configure(providerSettings, longContextSettings);
 		const registeredModels = applyLongContext(MODELS, longContextSettings);
-		if (registeredModels.length === 0) {
-			console.error("claude-bridge: no models available from pi-ai's anthropic catalog — update @earendil-works/pi-ai (requires >=1.5.1)");
-		}
 
 		// Pi session lifecycle events: drop the stream registration
 		const clearSession = (event: string) => {
@@ -132,7 +144,10 @@ export function createExtension(source: Runtime | (() => Promise<Runtime>)) {
 					ctx.ui?.notify?.(`claude-bridge: AskClaude is now a separate package. Install it with \`pi install npm:pi-claude-bridge-askclaude\`, or remove "askClaude" from ${globalConfigPath()}.`, "warning");
 				}
 			}
+			if (ctx.model?.provider === PROVIDER_ID) return selectBridge();
+			return undefined;
 		});
+		pi.on("model_select", (event) => event.model.provider === PROVIDER_ID ? selectBridge() : undefined);
 		pi.on("session_before_compact", (event, ctx) => {
 			rememberSummarySession(event.signal, ctx.sessionManager.getSessionId());
 		});
@@ -179,7 +194,7 @@ export function createExtension(source: Runtime | (() => Promise<Runtime>)) {
 		// pi's history keeps the arguments CC sent and a rebuild matches CC's records (#203).
 		// A `background: true` call (added by an extension) doesn't block the turn, so it gets no default.
 		pi.on("tool_call", (event, ctx) => {
-			if (isToolCallEventType("bash", event) && event.input.timeout == null && ctx.model?.provider === PROVIDER_ID
+			if (event.toolName === "bash" && event.input.timeout == null && ctx.model?.provider === PROVIDER_ID
 				&& (event.input as { background?: unknown }).background !== true) {
 				event.input.timeout = 120;
 			}
@@ -236,11 +251,6 @@ export function createExtension(source: Runtime | (() => Promise<Runtime>)) {
 			});
 		}
 
-		// Extensions that call pi-ai's complete()/stream() directly resolve the api id in
-		// pi-ai's own registry, which pi.registerProvider doesn't fill. One process-wide
-		// entry, never removed (/reload clears the registry itself): streamDirectCall
-		// holds no session state, so the latest activation's copy serves every session,
-		// including ones that outlive it. Its config (executable, long context) wins too.
-		registerApiProvider({ api: "claude-bridge", stream: streamDirectCall, streamSimple: streamDirectCall });
+		if (runtime) registerDirect(runtime.registerApiProvider);
 	};
 }

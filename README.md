@@ -37,7 +37,9 @@ To let other providers delegate tasks or questions to Claude Code, install the A
 
 ## Usage
 
-The model list comes from pi-ai's Anthropic catalog automatically. When pi-ai adds a new Claude model, it appears in `/model` after you update the package; no bridge update is needed. Dated snapshot ids (e.g. `claude-opus-4-5-20251101`) are not shown.
+The bridge ships a snapshot of pi-ai's Anthropic catalog. Update the bridge to get new models in `/model`. Dated snapshot IDs (e.g. `claude-opus-4-5-20251101`) are not shown.
+
+Pi can list the models without loading the query runtime. Extensions that call `pi-ai/compat` directly must first select a bridge model or make a request through Pi's provider registry.
 
 Claude Mythos 5.2 and 5.1 are listed too (at the bottom), though pi-ai leaves them out. Anthropic serves Mythos only to approved programs, so on accounts without access requests fail with a 404 "There's an issue with the selected model".
 

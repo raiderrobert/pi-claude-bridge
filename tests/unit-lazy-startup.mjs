@@ -21,15 +21,19 @@ it("registers without the query runtime and loads both SDKs on first use", async
 	writeFileSync(join(dir, "claude-bridge.json"), JSON.stringify({ provider }));
 	const { default: activate } = await import(new URL(manifest.pi.extensions[0], root));
 	const handlers = [];
+	let select;
 	let config;
 	activate({
-		on(name, fn) { if (name === "session_start") handlers.push(fn); },
+		on(name, fn) {
+			if (name === "session_start") handlers.push(fn);
+			if (name === "model_select") select = fn;
+		},
 		registerProvider(id, value) { assert.equal(id, "claude-bridge"); config = value; },
 	});
 	const sdk = "/@anthropic-ai/claude-agent-sdk/";
 	const mcp = "/@modelcontextprotocol/sdk/";
 	const cold = () => {
-		for (const part of [sdk, mcp, "/cc-session-io/", "/src/mcp-server.ts", "/src/session-sync.ts", "/src/convert.ts", "/src/query-state.ts"]) {
+		for (const part of [sdk, mcp, "/@earendil-works/pi-ai/", "/@earendil-works/pi-coding-agent/", "/@earendil-works/pi-tui/", "/cc-session-io/", "/src/mcp-server.ts", "/src/session-sync.ts", "/src/convert.ts", "/src/query-state.ts"]) {
 			assert.equal(loaded(part), false, part);
 		}
 	};
@@ -42,11 +46,44 @@ it("registers without the query runtime and loads both SDKs on first use", async
 	const call = (signal) => config.streamSimple(model, context, { sessionId: "cold", signal }).result();
 	assert.equal((await call(AbortSignal.abort())).stopReason, "aborted");
 	cold();
-	const output = await call();
+	await select({ model: { provider: "other" } });
+	cold();
+	const stream = config.streamSimple(model, context, { sessionId: "cold" });
+	const events = [];
+	for await (const event of stream) events.push(event);
+	const output = await stream.result();
+	assert.equal(events.at(-1).error, output);
 	assert.equal(output.stopReason, "error");
 	assert.match(output.errorMessage, /offline-missing-claude|ENOENT/);
 	assert.ok(loaded(sdk));
 	assert.ok(loaded(mcp));
+	const { getApiProvider, getModels, resetApiProviders } = await import("@earendil-works/pi-ai/compat");
+	const { buildModels, applyLongContext } = await import("../src/models.js");
+	assert.deepEqual(config.models, applyLongContext(buildModels(getModels("anthropic")), { plan: "pro", longContextExtraUsage: false }));
+	assert.ok(getApiProvider("claude-bridge"));
+	resetApiProviders();
+	await select({ model });
+	assert.ok(getApiProvider("claude-bridge"));
+});
+
+it("selecting a bridge model registers direct calls without starting a provider query", async () => {
+	const { createExtension } = await import("../src/registration.js");
+	const { getApiProvider, resetApiProviders } = await import("@earendil-works/pi-ai/compat");
+	resetApiProviders();
+	let loads = 0;
+	const activate = createExtension(async () => { loads++; throw new Error("unexpected query"); });
+	const handlers = {};
+	activate({
+		on(name, fn) { handlers[name] = fn; },
+		registerProvider() {},
+	});
+	const model = { provider: "claude-bridge" };
+	await handlers.session_start({ reason: "new" }, { model, cwd: process.cwd(), sessionManager: { getSessionId: () => "selected" } });
+	assert.ok(getApiProvider("claude-bridge"));
+	resetApiProviders();
+	await handlers.model_select({ model });
+	assert.ok(getApiProvider("claude-bridge"));
+	assert.equal(loads, 0);
 });
 
 it("concurrent calls share a load, cancel independently and retry after failure", async () => {
