@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { InvalidRecordingError, validateRecording, type SessionState } from "./session-sync.js";
+import { getAgentDir } from "./agent-dir.js";
+import { InvalidRecordingError, validateRecording, type SessionState } from "./recording.js";
 
 const FORMAT_VERSION = 1;
 

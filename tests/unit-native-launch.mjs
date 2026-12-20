@@ -12,8 +12,8 @@ import { createSession } from "cc-session-io";
 import { digestMessages } from "../src/message-digests.js";
 import { saveSessionState } from "../src/session-store.js";
 import { stateFor } from "./lib/session-state.mjs";
-const mod = await import("../src/index.js");
-const { __test } = mod;
+const mod = await import("../src/extension.js");
+const { __test } = await import("../src/index.js");
 const handlers = {};
 let provider;
 mod.default({ on: (name, fn) => { (handlers[name] ??= []).push(fn); }, registerProvider: (_id, value) => { provider = value; } });
@@ -31,6 +31,7 @@ for (const file of ["settings.json", "settings.local.json"]) {
 	}));
 }
 const requests = [], launches = [], env = {};
+const recordLaunch = (params) => { launches.push(params.options); return query(params); };
 let thinkingOnlyReplies = 0;
 let fallbackReplies = 0;
 const server = createServer(async (request, response) => {
@@ -81,7 +82,7 @@ before(async () => {
 	for (const [key, value] of Object.entries(env)) process.env[key] = value;
 	for (const fn of handlers.session_start) fn({}, { cwd, sessionManager: { getSessionId: () => "pi-native" } });
 	__test.resetSharedSession();
-	__test.setQuery((params) => { launches.push(params.options); return query(params); });
+	__test.setQuery(recordLaunch);
 });
 after(async () => {
 	__test.setQuery(null);
@@ -98,6 +99,16 @@ async function turn(messages, signal, text = ["ACK"]) {
 	assert.deepEqual(output.content.filter((b) => b.type === "text").map((b) => b.text), text);
 	return output;
 }
+
+it("the registered provider can launch without a query override", { timeout: 120_000 }, async () => {
+	__test.setQuery(null);
+	try {
+		await turn([user("first lazy query")]);
+	} finally {
+		__test.resetSharedSession();
+		__test.setQuery(recordLaunch);
+	}
+});
 
 it("native Claude Code accepts import, restart fork and prefix-write launches", { timeout: 120_000 }, async () => {
 	const prior = [user("first question"), say("first answer")];

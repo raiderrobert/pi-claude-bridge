@@ -2,8 +2,8 @@
 // CLAUDE_BRIDGE_DEBUG=1 enables debug logging to the bridge log in pi's agent
 // dir (log-paths.ts), not a fixed ~/.pi/agent.
 
-import { appendFileSync, mkdirSync } from "fs";
-import { dirname, join } from "path";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { debugLogPath } from "./log-paths.js";
 
 export const DEBUG = process.env.CLAUDE_BRIDGE_DEBUG === "1";

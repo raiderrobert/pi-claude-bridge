@@ -7,8 +7,8 @@
  * Paths resolve per call rather than at import time, so tests can swap the
  * environment mid-process and see the new paths immediately.
  */
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { join } from "path";
+import { getAgentDir } from "./agent-dir.js";
+import { join } from "node:path";
 
 export function debugLogPath(): string {
 	return process.env.CLAUDE_BRIDGE_DEBUG_PATH || join(getAgentDir(), "claude-bridge.log");

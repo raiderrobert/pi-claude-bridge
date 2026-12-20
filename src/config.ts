@@ -5,9 +5,7 @@
 // unparseable file is ignored (error to console.error, empty object returned)
 // so the extension always starts.
 
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+export { globalConfigPath, loadConfig } from "./catalog.js";
 
 export interface Config {
 	/** Removed: AskClaude is its own package. Read only to warn whoever still has it enabled. */
@@ -42,16 +40,6 @@ export interface Config {
 	};
 }
 
-function tryParseJson(path: string): Partial<Config> {
-	if (!existsSync(path)) return {};
-	try {
-		return JSON.parse(readFileSync(path, "utf-8"));
-	} catch (e) {
-		console.error(`claude-bridge: failed to parse ${path}: ${e}`);
-		return {};
-	}
-}
-
 export function claudeCodeSettings(provider: Config["provider"] = {}): { autoMemoryEnabled: boolean; disableAllHooks?: true } {
 	return { autoMemoryEnabled: provider.autoMemoryEnabled ?? false, ...(provider.disableAllHooks === true ? { disableAllHooks: true as const } : {}) };
 }
@@ -60,21 +48,4 @@ export function claudeCodeSettings(provider: Config["provider"] = {}): { autoMem
  *  only unless `provider.userSettings` is false. Project settings are never loaded. */
 export function settingSources(provider: Config["provider"] = {}): "user"[] {
 	return provider.userSettings === false ? [] : ["user"];
-}
-
-export function globalConfigPath(): string {
-	return join(getAgentDir(), "claude-bridge.json");
-}
-
-export function loadConfig(): Config {
-	const global = tryParseJson(globalConfigPath());
-	const preset = global.provider?.systemPromptPreset as unknown;
-	if (preset !== undefined && preset !== null && preset !== false && preset !== "claude_code") {
-		throw new Error(`claude-bridge: provider.systemPromptPreset must be "claude_code" or unset (on), or false/null (off), got ${JSON.stringify(preset)}`);
-	}
-	// Normalize unset to "claude_code" and false/null to absent so each state hashes one way.
-	const provider = { ...global.provider };
-	if (preset === undefined || preset === "claude_code") provider.systemPromptPreset = "claude_code";
-	else delete provider.systemPromptPreset;
-	return { askClaude: global.askClaude, provider };
 }

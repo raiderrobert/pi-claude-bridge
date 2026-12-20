@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 
 const PROVIDER_ID = "claude-bridge";
 
-const { default: activate } = await import("../src/index.js");
+const { default: activate } = await import("../src/extension.js");
 
 function activateWithMockPi(activateFn, options = {}) {
 	// pi appends handlers (a later bridge instance registers two session_start
@@ -54,7 +54,7 @@ describe("provider registration across module instances", () => {
 	it("later instance registers at session_start when its registry lacks the provider (#91)", async () => {
 		// A fresh module instance: the activate-time registration is skipped, and
 		// the decision moves to session_start with the session's own registry.
-		const { default: activateFresh } = await import("../src/index.js?own-registry-child");
+		const { default: activateFresh } = await import("../src/extension.js?own-registry-child");
 		const { registered, emit } = activateWithMockPi(activateFresh);
 		assert.equal(registered.length, 0, "no activation-time registration for a later instance");
 
@@ -65,7 +65,7 @@ describe("provider registration across module instances", () => {
 	});
 
 	it("later instance does not re-register when the registry already has the provider", async () => {
-		const { default: activateFresh } = await import("../src/index.js?shared-registry-child");
+		const { default: activateFresh } = await import("../src/extension.js?shared-registry-child");
 		const { registered, emit } = activateWithMockPi(activateFresh);
 
 		// Host passed the parent's registry down: the provider is already there.
